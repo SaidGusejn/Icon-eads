@@ -1,0 +1,250 @@
+name: Build Icon Pack APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: eads
+  APP_ID: eads.eads
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate Android project
+        run: |
+          cat > "$RUNNER_TEMP/generate.py" <<'PY'
+          import os, re, glob, shutil, zipfile
+          from xml.sax.saxutils import quoteattr
+
+          name, pkg = os.environ['APP_NAME'], os.environ['APP_ID']
+
+          zips = sorted(glob.glob('*.zip'), key=lambda z: z != 'Icon Pack.zip')
+          src = next((z for z in zips if 'icons.txt' in zipfile.ZipFile(z).namelist()), None)
+          if not src:
+              raise SystemExit('No ZIP with icons.txt in the repository root')
+
+          root = 'project'
+          main = root + '/app/src/main'
+          res = main + '/res'
+          nodpi = res + '/drawable-nodpi'
+          java = main + '/java/' + pkg.replace('.', '/')
+          for d in (nodpi, res + '/xml', res + '/values', main + '/assets', java):
+              os.makedirs(d, exist_ok=True)
+
+          def write(path, text):
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(text)
+
+          z = zipfile.ZipFile(src)
+          for n in z.namelist():
+              if n.endswith('.png'):
+                  if not re.fullmatch(r'[a-z][a-z0-9_]*\.png', n):
+                      raise SystemExit('Bad image name: ' + n)
+                  with open(nodpi + '/' + n, 'wb') as f:
+                      f.write(z.read(n))
+
+          items, calendars, icons = [], {}, []
+          for line in z.read('icons.txt').decode('utf-8-sig').splitlines():
+              if not line.strip():
+                  continue
+              comp, _, file = [p.strip() for p in line.split('|')]
+              if not os.path.isfile(nodpi + '/' + file):
+                  raise SystemExit('Missing image: ' + file)
+              icon = file[:-4]
+              if icon not in icons:
+                  icons.append(icon)
+              if comp == '-':
+                  continue
+              full = comp if comp.startswith(':') else 'ComponentInfo{%s}' % comp
+              day = re.fullmatch(r'(.*_)(\d+)', icon)
+              if icon.startswith('ic_calendar_') and day:
+                  calendars[full] = day.group(1)
+              else:
+                  items.append((full, icon))
+
+          head = '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+          appfilter = head + ''.join(
+              '  <item component=%s drawable="%s"/>\n' % (quoteattr(c), d) for c, d in items
+          ) + ''.join(
+              '  <calendar component=%s prefix="%s"/>\n' % (quoteattr(c), p) for c, p in calendars.items()
+          ) + '</resources>\n'
+          drawable = head + '  <category title="All"/>\n' + ''.join(
+              '  <item drawable="%s"/>\n' % i for i in icons) + '</resources>\n'
+          for d in (main + '/assets', res + '/xml'):
+              write(d + '/appfilter.xml', appfilter)
+              write(d + '/drawable.xml', drawable)
+
+          arr = ''.join('    <item>%s</item>\n' % i for i in icons)
+          write(res + '/values/icons.xml', head
+                + '  <string-array name="icon_pack" translatable="false">\n' + arr + '  </string-array>\n'
+                + '  <string-array name="icons_preview" translatable="false">\n' + arr + '  </string-array>\n'
+                + '</resources>\n')
+          write(res + '/values/strings.xml', head + '  <string name="app_name">%s</string>\n</resources>\n' % name)
+
+          settings = next((d for c, d in items if '{com.android.settings/' in c), None)
+          if not settings:
+              raise SystemExit('Settings icon not found in icons.txt')
+          shutil.copy(nodpi + '/' + settings + '.png', nodpi + '/app_logo.png')
+
+          actions = [
+              'org.adw.launcher.THEMES', 'org.adw.launcher.icons.ACTION_PICK_ICON',
+              'com.gau.go.launcherex.theme', 'com.novalauncher.THEME',
+              'com.teslacoilsw.launcher.THEME', 'com.anddoes.launcher.THEME',
+              'com.fede.launcher.THEME_ICONPACK', 'ch.deletescape.lawnchair.ICONPACK',
+              'com.dlto.atom.launcher.THEME', 'com.android.dxtop.launcher.THEME']
+          categories = [
+              'com.anddoes.launcher.THEME', 'com.fede.launcher.THEME_ICONPACK',
+              'com.teslacoilsw.launcher.THEME', 'com.novalauncher.category.CUSTOM_ICON_PICKER',
+              'com.gtp.nextlauncher.theme']
+          filters = ''.join(
+              '      <intent-filter>\n        <action android:name="%s"/>\n'
+              '        <category android:name="android.intent.category.DEFAULT"/>\n      </intent-filter>\n' % a
+              for a in actions)
+          filters += ''.join(
+              '      <intent-filter>\n        <action android:name="android.intent.action.MAIN"/>\n'
+              '        <category android:name="%s"/>\n      </intent-filter>\n' % c
+              for c in categories)
+
+          write(main + '/AndroidManifest.xml', '''<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="@string/app_name" android:icon="@drawable/app_logo"
+                android:roundIcon="@drawable/app_logo"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+          ''' + filters + '''    </activity>
+            </application>
+          </manifest>
+          ''')
+
+          write(java + '/MainActivity.java', '''package %s;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.BitmapFactory;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.BaseAdapter;
+          import android.widget.GridView;
+          import android.widget.ImageView;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  final String[] icons = getResources().getStringArray(R.array.icon_pack);
+                  final int size = (int) (72 * getResources().getDisplayMetrics().density);
+                  GridView grid = new GridView(this);
+                  grid.setNumColumns(GridView.AUTO_FIT);
+                  grid.setColumnWidth(size);
+                  grid.setVerticalSpacing(size / 6);
+                  grid.setFitsSystemWindows(true);
+                  grid.setAdapter(new BaseAdapter() {
+                      public int getCount() { return icons.length; }
+                      public Object getItem(int i) { return icons[i]; }
+                      public long getItemId(int i) { return i; }
+                      public View getView(int i, View old, ViewGroup parent) {
+                          ImageView v = old != null ? (ImageView) old : new ImageView(MainActivity.this);
+                          v.setLayoutParams(new GridView.LayoutParams(size, size));
+                          v.setPadding(8, 8, 8, 8);
+                          v.setImageResource(id(icons[i]));
+                          return v;
+                      }
+                  });
+                  grid.setOnItemClickListener((parent, view, i, rowId) -> pick(id(icons[i])));
+                  setContentView(grid);
+              }
+
+              private int id(String name) {
+                  return getResources().getIdentifier(name, "drawable", getPackageName());
+              }
+
+              private void pick(int res) {
+                  String action = getIntent().getAction();
+                  if (action == null || Intent.ACTION_MAIN.equals(action)) return;
+                  Intent result = new Intent();
+                  result.putExtra("icon", BitmapFactory.decodeResource(getResources(), res));
+                  result.putExtra(Intent.EXTRA_SHORTCUT_ICON_RESOURCE,
+                          Intent.ShortcutIconResource.fromContext(this, res));
+                  setResult(RESULT_OK, result);
+                  finish();
+              }
+          }
+          ''' % pkg)
+
+          write(root + '/settings.gradle', '''pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'iconpack'
+          include ':app'
+          ''')
+          write(root + '/build.gradle', "plugins { id 'com.android.application' version '8.5.2' apply false }\n")
+          write(root + '/app/build.gradle', '''plugins { id 'com.android.application' }
+          android {
+              namespace '%s'
+              compileSdk 34
+              defaultConfig {
+                  applicationId '%s'
+                  minSdk 21
+                  targetSdk 34
+                  versionCode %s
+                  versionName '1.%s'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          ''' % (pkg, pkg, os.environ['GITHUB_RUN_NUMBER'], os.environ['GITHUB_RUN_NUMBER']))
+          print('Icons: %d, mappings: %d, app logo: %s' % (len(icons), len(items), settings))
+          PY
+          python3 "$RUNNER_TEMP/generate.py"
+
+      - name: Keep the same signing key between builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+
+      - name: Build APK
+        working-directory: project
+        run: gradle assembleDebug --no-daemon
+
+      - name: Check APK
+        run: |
+          test -s project/app/build/outputs/apk/debug/app-debug.apk
+          cp project/app/build/outputs/apk/debug/app-debug.apk "$APP_NAME.apk"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.${{ github.run_number }}-${{ github.run_attempt }}" "$APP_NAME.apk" \
+            --title "$APP_NAME 1.${{ github.run_number }}" \
+            --notes "Icon pack $APP_NAME ($APP_ID)" \
+            --target "$GITHUB_SHA"
+          
